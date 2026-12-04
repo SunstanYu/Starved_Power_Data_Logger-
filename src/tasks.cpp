@@ -47,13 +47,13 @@
 #include "esp_task_wdt.h"
 
 // main.cpp 里的采样 / 存储原语
-extern const char* readSoilMoisture(int& mv, float& vwcPct);
+extern const char* readSoilMoisture(int& mv, float& vwcPct, int batteryMv);
 extern int getBatteryMv();
-extern bool readDht11(float& temperatureC, float& humidity);
+extern const char* readDht11(float& temperatureC, float& humidity, const char*& errStr);
 extern int readSpectralChannels(uint16_t* channels, size_t channelCapacity);
 extern String buildMeasurementRecord(int soilMv, float vwcPct, const char* soilQ,
                                      int batteryMv, float temperatureC,
-                                     float humidity, bool dhtOk,
+                                     float humidity, const char* dhtQ, const char* dhtErr,
                                      const uint16_t* spectralChannels, int spectralCount,
                                      float boardTempC, bool tmpOk);
 extern bool readTmp117(float& degC);
@@ -180,17 +180,18 @@ static void sensorTask(void*) {
 
     int soilMv = 0;
     float vwcPct = 0.0f;
-    const char* soilQ = readSoilMoisture(soilMv, vwcPct);
-    int batteryMv = getBatteryMv();
+    int batteryMv = getBatteryMv();          // 先量电池：土壤的欠压判据要用
+    const char* soilQ = readSoilMoisture(soilMv, vwcPct, batteryMv);
     float t = 0.0f, h = 0.0f;
-    bool dhtOk = readDht11(t, h);            // ← 这里会阻塞 ~2.5s，Net 任务照跑
+    const char* dhtErr = "OK";
+    const char* dhtQ = readDht11(t, h, dhtErr);   // ← 这里会阻塞 ~2.5s，Net 任务照跑
     float boardTempC = 0.0f;
     bool tmpOk = readTmp117(boardTempC);     // I2C 单次事务，不阻塞
     int n = readSpectralChannels(spectralChannels, 12);
 
     setPeripheralSwitches(false);
 
-    String rec = buildMeasurementRecord(soilMv, vwcPct, soilQ, batteryMv, t, h, dhtOk,
+    String rec = buildMeasurementRecord(soilMv, vwcPct, soilQ, batteryMv, t, h, dhtQ, dhtErr,
                                         spectralChannels, n, boardTempC, tmpOk);
     publishLatest(rec);                      // 网页立刻就能看到，不用等落盘
 

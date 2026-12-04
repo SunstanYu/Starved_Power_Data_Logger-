@@ -18,8 +18,8 @@
 //
 // 【为什么不再写死睡眠时长】原来是「醒 20s + 睡 10s」，然后按 30s 一轮推出
 // 「一小时 = 120 轮」。但实测一轮是 36.6s —— 采样工作（导轨稳定 1.5s +
-// DHT11 约 2.5s + AS7343 积分 + 落盘前 delay(2000)）比 AWAKE_DURATION_MS
-// 多出约 6.6s，而那个推导假设「醒着的时间 == AWAKE_DURATION_MS」。
+// DHT11 约 2.5s + AS7343 积分 + 落盘前 delay(2000)）比等待窗口多出约 6.6s，
+// 而那个推导假设「醒着的时间 == 等待窗口」。
 // 结果「每小时一条」实际是每 73 分钟一条，偏 22%，注释却写着一小时。
 //
 // 现在反过来：先定一轮多长，睡前用
@@ -27,12 +27,37 @@
 // 算出来（millis() 在深睡唤醒后从 0 重新开始，所以它就是本轮醒着的时长）。
 // 采样快慢不再影响周期，上面那个偏差从根上消失。
 const uint32_t CYCLE_PERIOD_MS = 60UL * 1000UL;    // 一轮（醒+睡）= 1 分钟
-const uint32_t AWAKE_DURATION_MS = 20 * 1000;      // 采样前的等待窗口
+// ★ 2026-12-04：等待窗口分两档。
+//
+// 这 20 秒的用途是【人刚插上板子时来得及接串口】—— 而那只在冷启动
+// （插电 / 按复位）时需要，深睡自动唤醒时没人在等着连串口。
+// 实测代价：醒 26.5s / 周期 60s = 占空比 44%，其中 20 秒纯空转（闪 LED +
+// delay(500)），而导轨全程开着。改成 3s 之后占空比降到约 16%，
+// 按同电压区间的实测放电速率（44% → 17.2 mV/h，73% → 33.4 mV/h，
+// 基本成正比）预计还能再降一半。
+const uint32_t AWAKE_WINDOW_COLD_MS  = 20 * 1000;  // 冷启动：留足接串口的时间
+const uint32_t AWAKE_WINDOW_WAKE_MS  = 3 * 1000;   // 深睡唤醒：无人值守，够采样就行
+uint32_t awakeWindowMs() {
+  return (esp_reset_reason() != ESP_RST_DEEPSLEEP) ? AWAKE_WINDOW_COLD_MS
+                                                  : AWAKE_WINDOW_WAKE_MS;
+}
 const uint32_t MIN_SLEEP_MS = 1000;                // 醒着超出周期时的兜底睡眠
 const uint32_t MODE_SWITCH_DELAY_MS = 5000;         // modePin(GPIO12) must stay LOW for 5s before leaving display mode
 // 落盘间隔。注意【不再按轮数判断】—— 改成累计真实经过的毫秒数，
 // 理由见下面 msSinceRecord 的注释。
 const uint32_t RECORD_INTERVAL_MS = 60UL * 60UL * 1000UL;   // 一小时
+// ★ 2026-12-04：低电压时改成每轮都落盘。
+//
+// 【依据】2026-11-15~19 那次 101 小时实测的分段放电速率：
+//     5500-5000mV  20h   21.1 mV/h      ← 平台
+//     5000-4500mV  28h   16.9 mV/h
+//     4500-4000mV  23h   21.0 mV/h
+//     4000-3500mV  15h   28.8 mV/h
+//     3500-3000mV   3h  142.7 mV/h      ← 崖
+//     3000-2300mV   3h  164.7 mV/h
+// 崖从 3.5V 到 2.37V 只用 6 小时 —— 按一小时一条，整个崖只落 6 个点。
+// 低于下面这个阈值就每轮都落，把末段拍清楚。
+const int RECORD_DENSE_BELOW_MV = 4000;
 
 // 本轮该睡多久。awakeMs 传 millis()。
 uint32_t plannedSleepMs(uint32_t awakeMs) {
@@ -51,6 +76,21 @@ int led = LED_BUILTIN;
 // 而 EXT0 要求 RTC GPIO —— ESP32-S3 的 RTC GPIO 只有 GPIO0~21。
 // J8 那六个脚（GPIO12~17）都在范围内，GPIO35 那类就不行。
 const gpio_num_t modePin = GPIO_NUM_12;             // LOW = logger mode, HIGH = display mode
+
+// ★ 2026-12-04：TMP117 的 /ALERT，过热停机的唤醒源。
+//
+// 【电平语义】ALERT 是开漏输出（数据表：'This open-drain output requires a
+// pullup resistor'），板上 R24 4.7k 就是那颗上拉：
+//     热（HIGH_Alert 置位）→ TMP117 拉低 → GPIO1 = 0
+//     降到 TLow 以下       → TMP117 释放 → GPIO1 = 1
+//
+// 【千万不要开片内下拉】modePin 因为物理悬空需要 rtc_gpio_pulldown_en()，
+// 这个脚恰恰相反 —— 片内下拉会和 R24 形成一条常通分压支路，持续漏几十 µA。
+// 对一个 starved power 节点，这和那条 300µA 的电池分压是同量级的问题。
+// 外部上拉的好处是深睡期间电平天然保持，不需要 rtc_gpio_hold 那套
+// （esp_sleep.h: 'Internal pullups and pulldowns don't work when RTC
+//  peripherals are shut down. In this case, external resistors need to be added.'）。
+const gpio_num_t alertPin = GPIO_NUM_1;
 
 // ---- 固态继电器 ASSR-1218：拉高才给对应那一路传感器供电 ----
 // 来源 StarvedLogger_PCB.kicad_pcb，完整表见 hardware/PINOUT.md。
@@ -119,6 +159,8 @@ const int soilAdcPin = A4;    // = GPIO14 = J8 第3脚 = ADC2_CH3；VH400 的 OU
 // 同时也贴着 ADC 自己的天花板 —— 读到这个值意味着「要么传感器异常，要么 ADC 饱和」，
 // 两种都不该当数据用，所以合成一个 SOIL_RANGE 就够了。
 const int SOIL_OUT_MAX_MV = 3100;
+// VH400 额定最低供电 3.5V（规格表）。低于此值读数不可信，见 readSoilMoisture()。
+const int SOIL_UNDERVOLT_MV = 3500;
 // 在位判据的两条轨。判「是否被钉在两条轨上」，不判「极差多大」——
 // 理由见 readSoilMoisture() 里的长注释。
 const int SOIL_RAIL_LO_MV = 150;
@@ -217,10 +259,25 @@ const int BATTERY_SANITY_FLOOR_MV = 3000;   // 0.75V/节 = 深度放空，读到
 const int BATTERY_LOW_STREAK = 3;           // 连续 3 次
 const int BATTERY_STABLE_SPREAD_MV = 300;   // 这 3 次的极差上限——悬空会飘，电池不会
 
+// ★ 2026-12-04：streak/lo/hi 从函数局部 static 挪到 RTC_NOINIT。
+//
+// 【原来是死代码，从来没生效过】函数局部 static 被链接器放在普通 DRAM
+// （实测 0x3fc9d8d8），深睡唤醒重跑 setup() 时 .bss 被清零，而本函数
+// 【每轮只被调用一次】—— 所以 streak 永远是 0→1，`1 < 3` 永远成立，
+// 到不了 3，永远返回 false。
+//
+// 2026-11-19 实测佐证：落在停机窗口 [3000,3700) 内的记录有 12 条
+// （3676/3640/3595/3550/3545/3619/3624/3531/3466/3371/3228/3038 mV），
+// 覆盖 12 小时，一次都没停机，节点一路跑到 2366mV。
+//
+// 这和 sampleCounter 是同一个 bug：需要跨深睡的状态放在了普通 SRAM。
+// 声明在 RTC 状态那一组里（见下面 RTC_STATE_MAGIC 附近）。
+RTC_NOINIT_ATTR uint32_t batLowStreak;
+RTC_NOINIT_ATTR int32_t  batLowLo;
+RTC_NOINIT_ATTR int32_t  batLowHi;
+
 // 返回 true 表示「确实该停机了」。
 bool batteryShouldShutdown(int batteryMv) {
-  static int streak = 0;
-  static int lo = 0, hi = 0;
 
 #ifdef BENCH_NO_BATTERY
   // ★ 独立开关，不再跟 FORCE_DISPLAY_MODE 绑在一起。
@@ -237,29 +294,29 @@ bool batteryShouldShutdown(int batteryMv) {
 #endif
 
   if (batteryMv < BATTERY_SANITY_FLOOR_MV) {
-    streak = 0;
+    batLowStreak = 0;
     Serial.printf("[BAT] %d mV below sanity floor %d -> NO BATTERY / wiring fault, "
                   "not low battery\n", batteryMv, BATTERY_SANITY_FLOOR_MV);
     return false;                       // 线路断了，绝不停机
   }
   if (batteryMv >= (int)(BATTERY_CUTOFF_V * 1000)) {
-    streak = 0;
+    batLowStreak = 0;
     return false;
   }
 
-  if (streak == 0) { lo = hi = batteryMv; }
-  else { if (batteryMv < lo) lo = batteryMv; if (batteryMv > hi) hi = batteryMv; }
-  streak++;
+  if (batLowStreak == 0) { batLowLo = batLowHi = batteryMv; }
+  else { if (batteryMv < batLowLo) batLowLo = batteryMv; if (batteryMv > batLowHi) batLowHi = batteryMv; }
+  batLowStreak++;
 
-  if (streak < BATTERY_LOW_STREAK) {
-    Serial.printf("[BAT] %d mV below cutoff (%d/%d) — waiting for confirmation\n",
-                  batteryMv, streak, BATTERY_LOW_STREAK);
+  if (batLowStreak < (uint32_t)BATTERY_LOW_STREAK) {
+    Serial.printf("[BAT] %d mV below cutoff (%lu/%d) — waiting for confirmation\n",
+                  batteryMv, (unsigned long)batLowStreak, BATTERY_LOW_STREAK);
     return false;
   }
-  if (hi - lo > BATTERY_STABLE_SPREAD_MV) {
-    Serial.printf("[BAT] readings unstable (spread %d mV > %d) -> floating pin, "
-                  "not a dying battery\n", hi - lo, BATTERY_STABLE_SPREAD_MV);
-    streak = 0;
+  if (batLowHi - batLowLo > BATTERY_STABLE_SPREAD_MV) {
+    Serial.printf("[BAT] readings unstable (spread %ld mV > %d) -> floating pin, "
+                  "not a dying battery\n", (long)(batLowHi - batLowLo), BATTERY_STABLE_SPREAD_MV);
+    batLowStreak = 0;
     return false;                       // 飘 = 悬空，不是电池在掉电
   }
   return true;
@@ -297,19 +354,37 @@ RTC_NOINIT_ATTR uint32_t sampleCounter;
 // 数轮数要求「每轮多长」是个已知常量，而那正是上面出 22% 偏差的原因。
 // 累计实际经过的时长，无论采样快慢、周期改成多少，「一小时一条」都成立。
 RTC_NOINIT_ATTR uint32_t msSinceRecord;
+// ★ 2026-12-04：累计运行秒数。
+//
+// 【为什么单独记而不是用 sampleCounter × 周期】下游要重建时间轴，而
+// sampleCounter 乘以周期要求读数据的人知道"周期是 60s"这个外部知识，
+// 周期一改历史数据就被误读。记录行里直接写 uptime_s，自带单位。
+// 用【秒】而不是毫秒：uint32_t 存毫秒 49.7 天就溢出，存秒能到 136 年。
+RTC_NOINIT_ATTR uint32_t totalUptimeS;
+RTC_NOINIT_ATTR uint32_t uptimeMsRem;   // 不足 1 秒的余量，避免整数除法逐轮丢精度
+// 注：batLowStreak / batLowLo / batLowHi 定义在 batteryShouldShutdown() 上方
+// （RTC_NOINIT_ATTR 必须挂在第一次声明上，否则 GCC 忽略 section 属性）。
+// 热停机状态：1 = 正在等降温，不走常规采样循环。
+RTC_NOINIT_ATTR uint32_t thermalHalted;
 
 void initRtcState() {
   if (rtcStateMagic == RTC_STATE_MAGIC) {
-    Serial.printf("[RTC] 状态保留：sample=%lu，距上次落盘 %lu ms\n",
-                  (unsigned long)sampleCounter, (unsigned long)msSinceRecord);
+    Serial.printf("[RTC] 状态保留：sample=%lu，uptime=%lus，距上次落盘 %lu ms，热停机=%lu\n",
+                  (unsigned long)sampleCounter, (unsigned long)totalUptimeS,
+                  (unsigned long)msSinceRecord, (unsigned long)thermalHalted);
     return;
   }
   rtcStateMagic = RTC_STATE_MAGIC;
   sampleCounter = 0;
+  totalUptimeS = 0;
+  uptimeMsRem = 0;
+  batLowStreak = 0;
+  batLowLo = batLowHi = 0;
+  thermalHalted = 0;
   // 冷启动让第一轮【立刻】落一条：给耗电测试一个 t=0 基准，
   // 也免得要等满一小时才能确认落盘链路是通的。
   msSinceRecord = RECORD_INTERVAL_MS;
-  Serial.println("[RTC] 冷启动（断过电）：计数归零，第一轮立即落盘");
+  Serial.println("[RTC] 冷启动（断过电）：全部状态归零，第一轮立即落盘");
 }
 
 // ====================== HELPERS ======================
@@ -355,12 +430,84 @@ extern "C" bool verifyOta() {
   return true;
 }
 
+// ★ 2026-12-04：事件记录行。
+//
+// 和测量记录分开：事件行要在【停机前】落盘，那时候一次完整采样跑不完
+// （而且过热的时候最不该做的就是再把四条导轨点亮 26 秒）。
+// 字段刻意和测量行同构（key=value 逗号分隔），下游用同一个解析器。
+String buildEventRecord(const char* event, float boardTempC, int batteryMv) {
+  String r = "event=";
+  r += event;
+  r += ",uptime_s=";
+  r += String(totalUptimeS);
+  r += ",sample_count=";
+  r += String(sampleCounter);
+  r += ",board_temp_c=";
+  r += String(boardTempC, 4);
+  r += ",voltage_mv=";
+  r += String(batteryMv);
+  r += ",time_ms=";
+  r += String(millis());
+  return r;
+}
+
+// ★ 2026-12-04：过热停机。调用后不返回。
+//
+// 【唤醒电平要翻过来】ALERT 开漏 + R24 上拉：热=低、降温=高。
+// 所以这里等的是【高】—— 热着的时候引脚是低，唤醒条件不成立，芯片一直睡；
+// 温度掉到 TLow(40°C) 以下 TMP117 释放引脚，被拉高，唤醒条件成立。
+// 如果反过来等低电平，会醒→睡→立刻又醒，变成忙等死循环。
+//
+// modePin 有效也是高电平，极性相同，所以两个脚共用一个 ANY_HIGH 掩码，
+// 不需要 EXT0/EXT1 分开。（ESP32-S3 的 ext1 所有脚共用一个触发电平，
+// soc_caps.h 里没有 SOC_PM_SUPPORT_EXT1_WAKEUP_MODE_PER_PIN。）
+void enterThermalHalt(float boardTempC, int batteryMv) {
+  Serial.printf("[THERM] 板温 %.2f°C 超过 45°C（ALERT 已拉低）—— 停机等降温到 40°C\n",
+                boardTempC);
+  thermalHalted = 1;
+  if (isStorageReady()) {
+    writeMeasurementRecord(buildEventRecord("overheat", boardTempC, batteryMv));
+  }
+  digitalWrite(batteryLedPin, HIGH);     // 现场肉眼可见
+  setPeripheralSwitches(false);          // 断外设，减少自发热
+  Serial.flush();
+
+  const uint64_t mask = (1ULL << (int)alertPin) | (1ULL << (int)modePin);
+  esp_sleep_enable_ext1_wakeup(mask, ESP_EXT1_WAKEUP_ANY_HIGH);
+  // ALERT 有外部上拉 R24，不要开片内拉 —— 片内下拉会和它形成常通分压支路。
+  rtc_gpio_pullup_dis(alertPin);
+  rtc_gpio_pulldown_dis(alertPin);
+  // modePin 物理悬空，仍然需要下拉住，否则浮空噪声会假唤醒。
+  rtc_gpio_pulldown_en(modePin);
+  rtc_gpio_pullup_dis(modePin);
+
+  // ★ 兜底定时唤醒。论证照抄下面 enterLowBatteryShutdown()：
+  // 唯一唤醒源是 ALERT 的话，TMP117 坏掉 / ALERT 线断 / 温度就是不降，
+  // 都会让节点永久睡死、必须人工去现场。6 小时醒一次读个引脚再睡，
+  // 占空比接近 0，换来的是【可恢复】。
+  esp_sleep_enable_timer_wakeup(6ULL * 3600ULL * 1000000ULL);
+  esp_deep_sleep_start();
+}
+
 // ★ A5：电量到底线时的收尾动作。调用后不返回。
 void enterLowBatteryShutdown(int batteryMv) {
   Serial.printf("[BAT] %d mV below cutoff %.2f V — flushing and halting.\n",
                 batteryMv, BATTERY_CUTOFF_V);
   digitalWrite(batteryLedPin, HIGH);
-  setPeripheralSwitches(false);          // 先断外设，减少残余放电
+
+  // ★ 2026-12-04：停机【前】落一条终局记录。
+  //
+  // 原来这个函数一行卡都没写 —— 而上面那句注释（"在写卡之前判，确保还有电落盘"）
+  // 说的是判定时机，不是真的写了。后果：到达截止时卡上最后一条记录可能是
+  // 59 分钟之前的，而且没有任何一行写明"我在跑了 X 小时、电压 Y mV 时停机了"。
+  // 对"测最大工作时间"这个目标，那恰好就是要的那个数字。
+  if (isStorageReady()) {
+    float t = 0.0f;
+    bool ok = readTmp117(t);             // TMP117 直供、不受 SSR 影响，这时还能读
+    writeMeasurementRecord(buildEventRecord("battery_cutoff", ok ? t : NAN, batteryMv));
+  }
+
+  setPeripheralSwitches(false);          // 再断外设，减少残余放电
   Serial.flush();
 
   // ★ 改：留一个【很长周期】的定时唤醒，而不是彻底不醒。
@@ -518,9 +665,35 @@ void initI2cBus() {
 // 2026-10-30 上板实测：ID 读回 0x0117，31.8~32.1°C，抖动 24~101 m°C，23 轮零失败。
 const uint8_t TMP117_ADDR      = 0x48;   // ADD0 接 GND
 const uint8_t TMP117_REG_TEMP  = 0x00;
+const uint8_t TMP117_REG_CFG   = 0x01;
+const uint8_t TMP117_REG_THIGH = 0x02;
+const uint8_t TMP117_REG_TLOW  = 0x03;
 const uint8_t TMP117_REG_ID    = 0x0F;
 const uint16_t TMP117_DEVICE_ID = 0x0117;
 bool tmp117Ready = false;
+
+// ★ 2026-12-04：过热停机用的 Therm 模式配置。
+//
+// 数据表 SNOSD82D 的 7.4.4.2 Therm Mode：
+//   "sets the HIGH_Alert status flag ... if the temperature exceeds the value in
+//    the high limit register. When set, the device clears the HIGH_Alert status
+//    flag if the conversion result goes below the value in the low limit register.
+//    Thus, the difference between the high and low limits effectively acts like a
+//    hysteresis."
+//   "the ALERT pin cannot be cleared by performing an I2C read of the configuration
+//    register or by performing an SMBus alert response command."
+//
+// 【为什么必须 Therm 而不是出厂默认的 Alert 模式】Alert 模式下 ALERT 引脚要靠
+// 「读配置寄存器」才能解除 —— 而深睡期间 MCU 不可能去读。Therm 模式的引脚是
+// 纯粹的温度状态，睡多久都不影响，这正是"等降温再唤醒"需要的原语。
+//
+// 配置字：出厂默认 0x0220（MOD=00 连续转换、CONV=100 → 1s、AVG=01 八次平均、
+// POL=0 低有效、DR/Alert=0 反映报警标志），只需把 bit4 (T/nA) 置 1。
+const uint16_t TMP117_CFG_THERM = 0x0220 | (1u << 4);   // = 0x0230
+// 限值：1 LSB = 7.8125 m°C，二进制补码。45°C → 0x1680，40°C → 0x1400。
+// 两者之差 5°C 就是回差 —— 回差由【我们】设定，不是器件固定值。
+const uint16_t TMP117_THIGH_RAW = 0x1680;   // 45.0 °C
+const uint16_t TMP117_TLOW_RAW  = 0x1400;   // 40.0 °C
 
 static bool tmp117Read16(uint8_t reg, uint16_t& out) {
   Wire.beginTransmission(TMP117_ADDR);
@@ -528,6 +701,39 @@ static bool tmp117Read16(uint8_t reg, uint16_t& out) {
   if (Wire.endTransmission(false) != 0) return false;   // repeated start
   if (Wire.requestFrom((int)TMP117_ADDR, 2) != 2) return false;
   out = ((uint16_t)Wire.read() << 8) | Wire.read();     // 大端
+  return true;
+}
+
+static bool tmp117Write16(uint8_t reg, uint16_t val) {
+  Wire.beginTransmission(TMP117_ADDR);
+  Wire.write(reg);
+  Wire.write((uint8_t)(val >> 8));     // 大端
+  Wire.write((uint8_t)(val & 0xFF));
+  return Wire.endTransmission() == 0;
+}
+
+// 写进去再读回来比对。【只看 endTransmission 的返回值不够】——
+// 那只说明从机应答了地址和字节，不说明寄存器真的变成了那个值。
+// 这就是本项目反复栽的那个形状，所以每一个写都带回读。
+static bool tmp117WriteVerify(uint8_t reg, uint16_t val, const char* what) {
+  if (!tmp117Write16(reg, val)) {
+    Serial.printf("[TMP117] 写 %s (0x%02X) 总线失败\n", what, reg);
+    return false;
+  }
+  uint16_t back = 0;
+  if (!tmp117Read16(reg, back)) {
+    Serial.printf("[TMP117] 回读 %s (0x%02X) 失败\n", what, reg);
+    return false;
+  }
+  // 配置寄存器高 4 位是只读状态标志（HIGH_Alert/LOW_Alert/Data_Ready/EEPROM_Busy），
+  // 会随转换变化，比对时必须屏蔽掉，否则回读永远"不符"。
+  uint16_t mask = (reg == TMP117_REG_CFG) ? 0x0FFF : 0xFFFF;
+  if ((back & mask) != (val & mask)) {
+    Serial.printf("[TMP117] %s 回读不符：写 0x%04X 读回 0x%04X（掩码 0x%04X）\n",
+                  what, val, back, mask);
+    return false;
+  }
+  Serial.printf("[TMP117] %s = 0x%04X 已确认\n", what, val);
   return true;
 }
 
@@ -544,7 +750,21 @@ bool initTmp117() {
     Serial.printf("[TMP117] wrong device id 0x%04X (expect 0x%04X).\n", id, TMP117_DEVICE_ID);
     return false;
   }
-  Serial.println("[TMP117] ready, id=0x0117.");
+  // ★ 2026-12-04：每次启动都重写限值和配置。
+  //
+  // 【为什么每次都写】这些值默认只写进【易失寄存器】，不进 EEPROM
+  // （数据表：EEPROM 默认锁定，"any I2C writes to the register map locations are
+  // performed only on the volatile registers"）。断电就回到出厂默认，而出厂默认是
+  //     THigh = 0x6000 = 192 °C    TLow = 0x8000 = −256 °C
+  // 两个都在量程极端，ALERT 永远不会触发 —— 也就是说不写就等于没有这个功能。
+  //
+  // 【顺序】先写限值再写配置：配置一旦进 Therm 模式就开始按限值比较，
+  // 限值还是默认值的那一瞬间会按 192°C 判，虽然无害但没必要。
+  if (!tmp117WriteVerify(TMP117_REG_THIGH, TMP117_THIGH_RAW, "THigh(45C)")) return false;
+  if (!tmp117WriteVerify(TMP117_REG_TLOW,  TMP117_TLOW_RAW,  "TLow(40C)"))  return false;
+  if (!tmp117WriteVerify(TMP117_REG_CFG,   TMP117_CFG_THERM, "CFG(Therm)")) return false;
+
+  Serial.println("[TMP117] ready, id=0x0117, Therm 模式 45/40C。");
   return true;
 }
 
@@ -608,9 +828,27 @@ float vh400VwcPercent(float v) {
 //
 // 这项检查【每轮都做】而不是只在开机做一次 —— 松线是会在运行中发生的，
 // AS7343 那次就是这么耗掉大半天的。每轮多 3 次 analogRead，成本可以忽略。
-const char* readSoilMoisture(int& mv, float& vwcPct) {
+// batteryMv 必须由调用方先量好传进来 —— VH400 是全板唯一直接吃原始电池
+// 电压的传感器（J7 的 /6v Sensor 来自 +6V，不经 LDO），它的额定最低供电是
+// 3.5V（Vegetronix 规格表 'Supply Voltage: 3.5V to 20 VDC'）。
+const char* readSoilMoisture(int& mv, float& vwcPct, int batteryMv) {
   mv = 0;
   vwcPct = 0.0f;
+
+  // ★ 2026-12-04：欠压判据。
+  //
+  // 【为什么必须有】2026-11-19 那次实测，电池低于 3600mV 的 12 条记录里，
+  // soil_mv 与 voltage_mv 的相关系数 r = 0.981 —— 读数在跟着供电走，不再反映
+  // 土壤。末段看起来像"土壤从 74% 干到 10%"，其实是传感器在欠压崩塌。
+  // 而当时 soil_q 全程报 ok，因为原判据只查引脚（悬空/超量程），【不查供电】。
+  //
+  // 阈值取规格书的 3500 而不是实测崩塌点（2860~2694mV 之间）：宁可把
+  // 2860~3500 这段标成可疑（那段其实还能用），也不要放过已经失真的数据。
+  if (batteryMv < SOIL_UNDERVOLT_MV) {
+    Serial.printf("[SOIL] 欠压：电池 %dmV < VH400 最低供电 %dmV —— 读数不可信\n",
+                  batteryMv, SOIL_UNDERVOLT_MV);
+    return "undervolt";
+  }
 
   pinMode(soilAdcPin, INPUT_PULLDOWN);
   int vDown = (int)analogReadMilliVolts(soilAdcPin);
@@ -669,11 +907,25 @@ int getBatteryMv() {
   return batteryMv;
 }
 
-bool readDht11(float& temperatureC, float& humidity) {
+// ★ 2026-12-04：返回质量位字符串而不是 bool，并把库的错误码带出来。
+//
+// 【为什么要错误码】2026-11-15~19 那次实测，DHT11 连续 28 小时 read_fail
+// （sample_count 3841–5461）然后自行恢复。两个假设都说得通：
+//     雨水直接接触   → 水膜桥接数据线，或进外壳使湿敏元件饱和
+//     J5 接触不良    → 10/30 那次同一传感器同一插座的真因就是线松
+// 两者的处理完全不同（防水罩 vs 重新压接），而我们【分不出来】——
+// 因为 getStatus() 的返回值被丢掉了：
+//     ERROR_TIMEOUT   根本没收到波形   → 线断 / 没供电 / 接触不良
+//     ERROR_CHECKSUM  收到但校验错     → 信号被干扰 / 内部受潮
+// 这条教训 10/30 就写进注释了，但没写进代码。现在落到记录行的 dht_err 字段。
+//
+// errStr 输出 "OK" / "TIMEOUT" / "CHECKSUM"（库 getStatusString() 的原值）。
+const char* readDht11(float& temperatureC, float& humidity, const char*& errStr) {
   Serial.println("[DHT11] Reading...");
   TempAndHumidity data = dht.getTempAndHumidity();
   humidity = data.humidity;
   temperatureC = data.temperature;
+  errStr = dht.getStatusString();
 
   // ★ 2026-10-30：判据补一条「湿度为 0 也算失败」。
   //
@@ -692,8 +944,27 @@ bool readDht11(float& temperatureC, float& humidity) {
   // 不加重试、不加延时：实测加 2.4s 的重试与重新 setup 完全无效。
   // （当时读不出的真实原因是一根线松了，不是时序。）
   if (isnan(humidity) || isnan(temperatureC) || humidity <= 0.0f) {
-    Serial.println("[DHT11] Failed to read from DHT11");
-    return false;
+    Serial.printf("[DHT11] 读失败（err=%s）\n", errStr);
+    return "read_fail";
+  }
+
+  // ★ 2026-12-04：量程判据。
+  //
+  // DHT11 额定湿度 20~90%RH、温度 0~50°C（库里 getLowerBoundHumidity() 等
+  // 对 DHT11 返回的就是这几个数）。11 月那次实测有 14 条记录湿度读到 95~96%，
+  // 全都标着 dht_q=ok —— 等于在给超规格的数据背书。而按"雨水"这个假设，
+  // 失败前那段高湿读数本身可能就是受潮的产物，不是真实环境值。
+  //
+  // 【仍然把数值写进记录】而不是换成 nan：超量程的读数有参考价值
+  // （至少说明"非常湿"），丢掉反而损失信息。标出来，让下游自己决定要不要用。
+  const float hLo = (float)dht.getLowerBoundHumidity();
+  const float hHi = (float)dht.getUpperBoundHumidity();
+  const float tLo = (float)dht.getLowerBoundTemperature();
+  const float tHi = (float)dht.getUpperBoundTemperature();
+  if (humidity < hLo || humidity > hHi || temperatureC < tLo || temperatureC > tHi) {
+    Serial.printf("[DHT11] 超量程：%.1fC/%.1f%%（额定 %.0f~%.0fC / %.0f~%.0f%%）\n",
+                  temperatureC, humidity, tLo, tHi, hLo, hHi);
+    return "out_of_range";
   }
 
   Serial.print("[DHT11] Temperature: ");
@@ -701,7 +972,7 @@ bool readDht11(float& temperatureC, float& humidity) {
   Serial.print(" C, Humidity: ");
   Serial.print(humidity);
   Serial.println(" %");
-  return true;
+  return "ok";
 }
 
 bool initSpectralSensor() {
@@ -801,7 +1072,8 @@ String buildMeasurementRecord(
   int batteryMv,
   float temperatureC,
   float humidity,
-  bool dhtOk,
+  const char* dhtQ,
+  const char* dhtErr,
   const uint16_t* channels,
   int channelCount,
   float boardTempC,
@@ -833,6 +1105,14 @@ String buildMeasurementRecord(
   record += DISPLAY_SENSOR_TYPE;
   record += ",sample_count=";
   record += String(sampleCounter);
+  // ★ 2026-12-04：累计运行秒数。
+  //
+  // 【为什么要这个字段】time_ms 是 millis()，而 millis() 每次深睡唤醒后从 0
+  // 重新开始，所以每条记录的 time_ms 都是约 24520 —— 完全不能用来算经过了多久。
+  // 11 月那次 101 小时的数据，重建时间轴只能靠 sample_count × 60s，而那要求
+  // 读数据的人知道"周期是 60s"这个外部知识，周期一改历史数据就被误读。
+  record += ",uptime_s=";
+  record += String(totalUptimeS);
   // ★ 2026-11-09：moisture= 换成三个字段。
   //
   // 【为什么改名而不是沿用 moisture=】旧字段装的是 12bit 原始 ADC 码（0~4095），
@@ -856,12 +1136,18 @@ String buildMeasurementRecord(
   // 返回了 NaN、解析出错。在 esp32-autoflash 的评测里正好栽过同一个坑
   // ——「读数恒 0」到底是代码写坏了还是传感器坏了，只看数值无法归因。
   // 带上质量位，归因就从「猜」变成「读一个字段」。
+  // 读失败才写 nan；超量程【仍然写数值】并靠 dht_q 标出来，
+  // 理由见 readDht11() 里那段 —— 超量程的读数有参考价值，丢掉损失信息。
+  const bool dhtGotValue = (strcmp(dhtQ, "read_fail") != 0);
   record += ",temp_c=";
-  record += dhtOk ? String(temperatureC, 1) : String("nan");
+  record += dhtGotValue ? String(temperatureC, 1) : String("nan");
   record += ",humidity=";
-  record += dhtOk ? String(humidity, 1) : String("nan");
+  record += dhtGotValue ? String(humidity, 1) : String("nan");
   record += ",dht_q=";
-  record += dhtOk ? "ok" : "read_fail";
+  record += dhtQ;
+  // 库的错误码原值：OK / TIMEOUT / CHECKSUM。两者指向完全不同的排查路线。
+  record += ",dht_err=";
+  record += dhtErr;
   // ★ A3：时钟来源。没对过时只有相对时间（time_ms + 采样序号），
   // 下游据此判断 time= 字段可不可信，而不是看到有值就当真。
   // ★ 2026-10-30 新增：TMP117 板载温度。和 DHT11 的 temp_c 是两回事 ——
@@ -1197,6 +1483,33 @@ void initializeLoggerPeripherals() {
     writeMeasurementRecord("2026/10/30 test：");
     Serial.println("[SD] boot marker written.");
   }
+
+  // ★ 2026-12-04：从热停机醒来。
+  //
+  // 唤醒电平是高，而高 = TMP117 释放了 ALERT = 温度已掉到 TLow(40°C) 以下。
+  // 所以只要确认是 ALERT 这个脚把我们叫醒的，就可以恢复正常运行。
+  // 用 esp_sleep_get_ext1_wakeup_status() 分辨是 ALERT 还是 modePin —— 两个脚
+  // 共用一个 ANY_HIGH 掩码，不分辨就不知道是降温了还是用户要进 display。
+  if (thermalHalted) {
+    const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+    const bool byAlert = (cause == ESP_SLEEP_WAKEUP_EXT1) &&
+                         (esp_sleep_get_ext1_wakeup_status() & (1ULL << (int)alertPin));
+    if (byAlert || digitalRead((int)alertPin) == HIGH) {
+      // 兜底定时器把我们叫醒、而温度也确实降了，也走这条路 —— 判据仍然
+      // 唯一地取自引脚电平，不去比较软件温度（两个判据会互相矛盾）。
+      float t = 0.0f;
+      bool ok = readTmp117(t);
+      thermalHalted = 0;
+      digitalWrite(batteryLedPin, LOW);
+      Serial.printf("[THERM] 已降温（ALERT 解除），板温 %.2f°C —— 恢复正常运行\n",
+                    ok ? t : NAN);
+      if (isStorageReady()) {
+        writeMeasurementRecord(buildEventRecord("cooled", ok ? t : NAN, getBatteryMv()));
+      }
+    } else {
+      Serial.println("[THERM] 兜底定时器唤醒，但仍然过热 —— 继续停机");
+    }
+  }
 }
 
 void initializeDisplayStorage() {
@@ -1230,6 +1543,8 @@ void setup() {
   // 和本文件开头对 modePin 的定义一致。
   // 深睡时保持低电平还顺带避免 EXT0(configureWakeSources) 被浮空噪声误唤醒。
   pinMode((int)modePin, INPUT_PULLDOWN);
+  // ALERT 有外部上拉 R24 4.7k，【不要】加片内拉（会形成常通分压支路漏电）。
+  pinMode((int)alertPin, INPUT);
   setPeripheralSwitches(false);
   digitalWrite(batteryLedPin, LOW);
 
@@ -1323,7 +1638,7 @@ void loop() {
   Serial.print("Elapsed time: ");
   Serial.print(elapsed_time / 1000);
   Serial.print("s / ");
-  Serial.print(AWAKE_DURATION_MS / 1000);
+  Serial.print(awakeWindowMs() / 1000);
   Serial.println("s");
 
   // LED blinking
@@ -1340,7 +1655,7 @@ void loop() {
   }
 
   // ================== Normal deep-sleep flow ==================
-  if (elapsed_time >= AWAKE_DURATION_MS) {
+  if (elapsed_time >= awakeWindowMs()) {
     // Allow GPIO12 HIGH to interrupt the logger cycle immediately.
     if (isDisplayModeRequested()) {
       restartForModeSwitch("[MODE] GPIO12 HIGH detected. Restarting into display mode.");
@@ -1350,28 +1665,50 @@ void loop() {
     delay(500);
     initializeLoggerPeripherals();
 
-    int soilMv = 0;
-    float vwcPct = 0.0f;
-    const char* soilQ = readSoilMoisture(soilMv, vwcPct);
+    // ★ 2026-12-04：电池先量 —— 土壤的欠压判据要用它（VH400 直接吃原始
+    // 电池电压，低于 3.5V 读数就跟着供电走了）。顺带：真要停机的话也没必要
+    // 再跑完整一轮采样。
     int batteryMv = getBatteryMv();
     if (batteryShouldShutdown(batteryMv)) {
-      enterLowBatteryShutdown(batteryMv);   // 在写卡【之前】判，确保还有电落盘
+      enterLowBatteryShutdown(batteryMv);   // 不返回，里面会先落一条终局记录
     }
+    int soilMv = 0;
+    float vwcPct = 0.0f;
+    const char* soilQ = readSoilMoisture(soilMv, vwcPct, batteryMv);
     float temperatureC = 0.0f;
     float humidity = 0.0f;
-    bool dhtOk = readDht11(temperatureC, humidity);
+    const char* dhtErr = "OK";
+    const char* dhtQ = readDht11(temperatureC, humidity, dhtErr);
     float boardTempC = 0.0f;
     bool tmpOk = readTmp117(boardTempC);
     int spectralCount = readSpectralChannels(spectralChannels, ksfAS7343NumChannels);
+
+    // ★ 2026-12-04：过热停机。【判据唯一地取自 ALERT 引脚电平】。
+    //
+    // 不拿软件读到的 boardTempC 去比 45°C —— 那会引入第二个判据，而两个判据
+    // 可以互相矛盾：软件读到 45.1 而 TMP117 上一次转换（最多 1 秒前）读的是
+    // 44.9，此时 ALERT 仍是高；于是我们判"过热"进停机、停机又等高电平、
+    // 条件立刻成立 → 醒→睡→醒 忙等死循环，把电池烧光。
+    // 让 TMP117 做比较、我们只读一个脚，判据就只有一个。
+    // boardTempC 只进记录给人看，不参与判定。
+    //
+    // 放在这里而不是 setup：等待窗口至少 3 秒 > TMP117 的 1 秒转换周期，
+    // 所以冷启动刚写完限值那一瞬间的空档已经过去了。
+    if (tmp117Ready && digitalRead((int)alertPin) == LOW) {
+      enterThermalHalt(tmpOk ? boardTempC : NAN, batteryMv);   // 不返回
+    }
 
     sampleCounter++;
     Serial.printf("[SAMPLE] Count=%lu，距上次落盘 %lu/%lu ms\n",
                   (unsigned long)sampleCounter,
                   (unsigned long)msSinceRecord, (unsigned long)RECORD_INTERVAL_MS);
 
-    // 用的是【上一轮睡前累加到的值】—— 这一轮的时长要等算出睡眠时长才知道，
-    // 在下面进深睡之前才加。
-    if (msSinceRecord >= RECORD_INTERVAL_MS) {
+    // ★ 2026-12-04：低电压时每轮都落盘。崖从 3.5V 到 2.37V 只用 6 小时，
+    // 一小时一条的话整个崖只有 6 个点。阈值依据见 RECORD_DENSE_BELOW_MV。
+    const bool dense = (batteryMv < RECORD_DENSE_BELOW_MV);
+    // msSinceRecord 用的是【上一轮睡前累加到的值】—— 这一轮的时长要等算出
+    // 睡眠时长才知道，在下面进深睡之前才加。
+    if (dense || msSinceRecord >= RECORD_INTERVAL_MS) {
       if (isStorageReady()) {
         String record = buildMeasurementRecord(
           soilMv,
@@ -1380,7 +1717,8 @@ void loop() {
           batteryMv,
           temperatureC,
           humidity,
-          dhtOk,
+          dhtQ,
+          dhtErr,
           spectralChannels,
           spectralCount,
           boardTempC,
@@ -1389,7 +1727,10 @@ void loop() {
         writeMeasurementRecord(record);
         // ★ 扣减 RECORD_INTERVAL_MS 而不是归零：周期不可能正好整除一小时，
         // 归零会把每次的零头丢掉，累积成系统性偏慢。扣减把余量带到下一轮。
-        msSinceRecord -= RECORD_INTERVAL_MS;
+        // dense 模式下可能还没满一小时就落了盘，那就不扣 —— 整点那一条照旧。
+        if (msSinceRecord >= RECORD_INTERVAL_MS) {
+          msSinceRecord -= RECORD_INTERVAL_MS;
+        }
       } else {
         Serial.printf("[%s] Storage unavailable. Measurement not recorded.\n", getStorageName());
         // 卡坏了【不扣减】：下一轮还会再试，不要因为写失败就把这一小时吞掉。
@@ -1411,7 +1752,12 @@ void loop() {
     // 导轨断完再算：millis() 到这里才是本轮真实的醒着时长。
     uint32_t awakeMs = millis();
     uint32_t sleepMs = plannedSleepMs(awakeMs);
-    msSinceRecord += awakeMs + sleepMs;
+    const uint32_t cycleMs = awakeMs + sleepMs;
+    msSinceRecord += cycleMs;
+    // 累计运行秒数：先累毫秒余量再换算，避免整数除法每轮丢掉不足 1 秒的部分。
+    uptimeMsRem += cycleMs;
+    totalUptimeS += uptimeMsRem / 1000;
+    uptimeMsRem %= 1000;
     enterTimedDeepSleep(awakeMs, sleepMs);
 
     // 2) D6 HIGH wakeup (EXT0)
