@@ -129,7 +129,33 @@ void enableSensorRails(bool on) {
 const int switch1Pin = T10;    // = GPIO10，实为 I2C SDA 5V —— 勿驱动
 const int switch2Pin = T6;     // = GPIO6，本板未连接
 const int switch3Pin = T9;     // = GPIO9，实为 I2C SCL 3.3V —— 勿驱动
-const int batteryLedPin = T13;
+// ★ 2026-12-16：T13 → GPIO3。原来是错的，而且【指示灯从来没亮过】。
+//
+// variant 头文件里 `static const uint8_t T13 = 13;`，所以 batteryLedPin 一直是
+// GPIO13 —— 而 GPIO13 在本板上是 J8 第2脚，【悬空排针】。
+// 板上真正的指示灯在 /LOW_BAT_LED = GPIO3（R12 1k → D1），见 hardware/PINOUT.md。
+// 固件一直在驱动一个没接任何东西的排针脚，digitalWrite 不报错，所以没人发现 ——
+// 和 10-30 那批 Feather-vs-PCB 引脚错配同一类，当时漏掉了这一个。
+//
+// GPIO3 是 ESP32-S3 的 strapping 脚（JTAG_SEL），但 strapping 只在复位那一刻
+// 采样，开机后当普通输出驱动没问题。
+const int batteryLedPin = 3;
+
+// ★ 2026-12-16：给 modePin 当高电平源。
+//
+// modePin(GPIO12 = J8 第1脚) 物理悬空，要进 display 模式得把它拉高，而
+// 【J8 六个脚全是纯 GPIO、没有 VCC 脚】，本来只能从 J1 的 +3.3V 飞线。
+// 把相邻的 J8 第2脚(GPIO13)配成高电平输出之后，一个 2.54mm 跳线帽短接
+// J8 的 1-2 脚就能进 display 模式。
+//
+// 【不在深睡期间 hold 住】插着跳线帽时 3.3V 会经 GPIO12 的片内下拉持续漏电
+// （按片内拉阻 45k 估算约 73µA，这个阻值未查证），而不 hold 的话深睡期间
+// 它是高阻、跳线帽插错也驱动不了东西。代价是插上后最多等一个周期（60s）
+// 才切过去 —— 每次唤醒 setup 都会重新拉高、然后才读 modePin，所以功能不受影响。
+//
+// ⚠️ J8 第3脚是 GPIO14 = VH400 的土壤信号线。跳线帽插偏一位（2-3 脚）
+// 就是把推挽输出怼到 VH400 的运放输出上（源阻抗实测几百欧，约 5.8mA）。
+const gpio_num_t modeSrcPin = GPIO_NUM_13;
 
 
 // ★ 2026-10-30：A3(GPIO15) → GPIO5。本板 J5 三脚 3.3V 传感器的信号脚经 R5 1k 接 GPIO5。
@@ -902,7 +928,8 @@ int getBatteryMv() {
   Serial.println(" V");
 
   digitalWrite(batteryLedPin, vbat < BATTERY_LOW_THRESHOLD_V ? HIGH : LOW);
-  Serial.printf("[BAT] T13=%s\n", vbat < BATTERY_LOW_THRESHOLD_V ? "HIGH" : "LOW");
+  Serial.printf("[BAT] LOW_BAT_LED(GPIO%d)=%s\n", batteryLedPin,
+                vbat < BATTERY_LOW_THRESHOLD_V ? "HIGH" : "LOW");
 
   return batteryMv;
 }
@@ -1543,6 +1570,10 @@ void setup() {
   // 和本文件开头对 modePin 的定义一致。
   // 深睡时保持低电平还顺带避免 EXT0(configureWakeSources) 被浮空噪声误唤醒。
   pinMode((int)modePin, INPUT_PULLDOWN);
+  // 必须在读 modePin 之前拉高：下面还有 SENSOR_RAIL_SETTLE_MS(1500ms) 的延时，
+  // 到 displayModeActive = isDisplayModeRequested() 时电平早已稳定。
+  pinMode((int)modeSrcPin, OUTPUT);
+  digitalWrite((int)modeSrcPin, HIGH);
   // ALERT 有外部上拉 R24 4.7k，【不要】加片内拉（会形成常通分压支路漏电）。
   pinMode((int)alertPin, INPUT);
   setPeripheralSwitches(false);

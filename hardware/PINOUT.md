@@ -20,14 +20,14 @@
 | GPIO0  | 4  | `Net-(U1-IO0)` | SW1 启动按键（R2 10k 上拉） | — |
 | GPIO1  | 5  | `/ALERT` | TMP117 报警输出（R24 4.7k 上拉）→ **过热停机唤醒源**（`alertPin`） | 实测常态 HIGH，无报警 |
 | GPIO2  | 6  | `/BAT_SENSE` | 电池电压分压 **ADC1_CH1** | 恒 3118，spread=0（低阻分压输出） |
-| GPIO3  | 7  | `/LOW_BAT_LED` | 低电量指示灯（R12 1k → D1） | 约 1357，spread≈256 |
+| GPIO3  | 7  | `/LOW_BAT_LED` | 低电量指示灯（R12 1k → D1）= **`batteryLedPin`**。strapping 脚(JTAG_SEL)，复位后当输出无妨 | 约 1357，spread≈256 |
 | GPIO5  | 9  | `Net-(U1-IO5)` | **J5** 三脚 3.3V 传感器信号（R5 1k 串联）→ DHT11 | SSR 合闸后被模块上拉钉在 4095 |
 | GPIO8  | 12 | `/I2C_SDA 3.3v` | 3.3V I2C 数据（R? 4.7k 上拉） | 恒 4095，spread=0 |
 | GPIO9  | 13 | `/I2C_SCL 3.3V` | 3.3V I2C 时钟（R8 4.7k 上拉） | 恒 4095，spread=0 |
 | GPIO10 | 14 | `/I2C_SDA 5v` | 5V I2C 数据（R15 4.7k 上拉） | 恒 4095，spread=0 |
 | GPIO11 | 15 | `/I2C_SCL 5v` | 5V I2C 时钟（R14 4.7k 上拉） | 恒 4095，spread=0 |
 | GPIO12 | 16 | `Net-(J8-Pin_1)` | **J8** 第1脚 → **`modePin`**（LOW=logger / HIGH=display） | 悬空（需外接开关/跳线） |
-| GPIO13 | 17 | `Net-(J8-Pin_2)` | **J8** 第2脚 | 悬空 |
+| GPIO13 | 17 | `Net-(J8-Pin_2)` | **J8** 第2脚 → **`modeSrcPin`**，恒输出高电平。跳线帽短接 J8 的 1-2 脚即进 display 模式 | 2026-12-16 起由固件驱动 |
 | GPIO14 | 18 | `Net-(J8-Pin_3)` | **J8** 第3脚 → **土壤湿度 VH400 的 OUT**（`soilAdcPin`，ADC2_CH3） | 2026-11-09 实接；悬空时稳定读 raw≈1189 |
 | GPIO15 | 19 | `Net-(J8-Pin_4)` | **J8** 第4脚 | 悬空 |
 | GPIO16 | 20 | `Net-(J8-Pin_5)` | **J8** 第5脚 | 悬空 |
@@ -138,6 +138,24 @@ J7 第3脚（→R4→GPIO21）空置。
 **VWC 换算曲线**来自 `vegetronix.com/Products/VH400/VH400-Piecewise-Curve`，
 5 段（官方页面标题误写成 "4 segents"，网上转载普遍漏掉第 5 段）。
 已验算：四个接缝两侧最大差 0.014%，全程单调。0.1V 以下公式给负值，代码**故意不截断**。
+
+---
+
+### 怎么进 display（网页数据查看）模式
+
+```
+J8 第1脚 = GPIO12 = modePin     LOW = logger / HIGH = display
+J8 第2脚 = GPIO13 = modeSrcPin  固件恒驱动高电平
+→ 一个 2.54mm 跳线帽短接 J8 的 1-2 脚
+```
+
+AP：SSID `ESP32S3-Gateway` / 密码 `12345678` / 网址 `http://192.168.10.1`
+
+- 插上后**最多等一个周期（60s）**才切过去：`modeSrcPin` 不在深睡期间 hold，
+  每次唤醒 `setup()` 重新拉高后才读 `modePin`
+- 退出要**连续 LOW 满 5 秒**（`MODE_SWITCH_DELAY_MS`）才会切回 logger
+- ⚠️ **跳线帽别插偏**：J8 第3脚是 GPIO14 = VH400 土壤信号。插到 2-3 脚
+  就是把 GPIO13 的推挽输出怼到 VH400 的运放输出上（约 5.8 mA）
 
 ---
 
