@@ -1534,7 +1534,15 @@ void initializeLoggerPeripherals() {
         writeMeasurementRecord(buildEventRecord("cooled", ok ? t : NAN, getBatteryMv()));
       }
     } else {
-      Serial.println("[THERM] 兜底定时器唤醒，但仍然过热 —— 继续停机");
+      // ★ 2026-12-16（code-review 指出）：这里原来只打印「继续停机」却【不停机】，
+      // setup 会继续走完、导轨上电 1.5s、跑完一整轮采样，直到 loop 里的 ALERT
+      // 检查才重新停机 —— 日志和控制流不符，正是本项目反复栽的那个形状。
+      // 改成就地停机：醒着时间从约 9s 降到约 2s，事件记录照写（6 小时一条
+      // 「仍然过热」的心跳，带当时温度，有诊断价值）。
+      float t = 0.0f;
+      bool ok = readTmp117(t);
+      Serial.println("[THERM] 兜底定时器唤醒，仍然过热 —— 就地继续停机");
+      enterThermalHalt(ok ? t : NAN, getBatteryMv());   // 不返回
     }
   }
 }
