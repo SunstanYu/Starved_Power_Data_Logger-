@@ -155,6 +155,9 @@ static String buildPageHead() {
   html += ".spectral-value{display:block;font-size:18px;margin-top:6px;}";
   html += "ul{margin:0;padding-left:18px;}li{margin:6px 0;line-height:1.4;}";
   html += ".muted{color:var(--muted);font-size:14px;}";
+  html += ".btn{display:inline-block;background:var(--accent);color:#fffdf8;text-decoration:none;"
+          "border-radius:12px;padding:12px 20px;font-size:16px;margin:4px 8px 4px 0;}";
+  html += ".btn:active{opacity:0.8;}";
   html += "@media (max-width:640px){body{padding:14px;}h1{font-size:24px;}.metric-value{font-size:22px;}}";
   html += "</style></head><body>";
   html += "<main class='shell'><section class='hero'>";
@@ -179,6 +182,8 @@ static String buildPageTail() {
   return F("</ul><p class='muted'>Refresh the page to load the latest sample "
            "from storage.</p></section></section></main>"
            // 打开页面即对时：设备没有 RTC 也没有网络，浏览器是唯一时间源
+           "<p><a class='btn' href='/download' download='sensor_log.txt'>"
+           "\xe2\xac\x87 Download sensor_log.txt</a></p>"
            "<p class='muted'>Firmware update: "
            "<a href='/update'>/update</a></p>"
            "<script>"
@@ -229,6 +234,23 @@ static void handleSetTime() {
   server.send(200, "text/plain", "ok");
 }
 
+// ★ 2026-12-16：原始数据文件下载。
+//
+// Content-Disposition 让浏览器存成文件而不是在标签页里显示；
+// CONTENT_LENGTH_UNKNOWN 走分块传输，理由见 main.cpp 里 streamDisplayRawData()
+// 的注释（文件随时在被 storage 任务追加，先报长度会对不上）。
+static void handleDownload() {
+  server.sendHeader("Content-Disposition", "attachment; filename=\"sensor_log.txt\"");
+  server.sendHeader("Cache-Control", "no-store");
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/plain; charset=utf-8", "");
+  if (!streamDisplayRawData(emitChunk)) {
+    // 头已经发出去了，只能在正文里说明 —— 下载到的文件会是这句话。
+    server.sendContent("ERROR: storage not ready, or no single log file in this storage mode.\n");
+  }
+  server.sendContent("");               // 空块 = 结束
+}
+
 static void handleRoot() {
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.send(200, "text/html", "");
@@ -253,6 +275,7 @@ void displayGatewaySetup() {
 
   server.on("/", HTTP_GET, handleRoot);
   server.on("/settime", HTTP_GET, handleSetTime);
+  server.on("/download", HTTP_GET, handleDownload);
   updater.setup(&server, "/update", OTA_USER, OTA_PASS);   // ← 带认证的上传端点
   server.begin();
   Serial.println("[DISPLAY] HTTP server started.");

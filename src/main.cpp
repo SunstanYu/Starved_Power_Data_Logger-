@@ -1413,6 +1413,46 @@ String getDisplayStoredDataHtml() {
   return html;
 }
 
+// ★ 2026-12-16：把数据文件【原样】流式吐出来，给网页的下载按钮用。
+//
+// 和 streamDisplayStoredData() 的区别：那个把每行包进 <li> 渲染成 HTML，
+// 这个一个字节都不加工 —— 下载下来要能直接喂给解析脚本。
+//
+// 【整段持锁】StorageGuard 覆盖 open→读完→close 全程。注释见 tasks.h：
+// SD 底层是 SPI + FATFS，不是线程安全的，而 storage 任务随时可能在追加写。
+// 分两次取锁（先量大小再读）会让文件在两次之间长大，字节数对不上。
+//
+// 【用分块传输而不是先报 Content-Length】同样是因为文件随时在长。
+// 代价是浏览器没有下载进度条，换来的是不会因为长度不符而传坏。
+//
+// 注：日志是纯 ASCII 文本，所以用 String(buf) 以 NUL 截断是安全的；
+// 哪天往里写二进制就必须换成按长度构造。
+bool streamDisplayRawData(void (*emit)(const String&)) {
+  StorageGuard g;
+  if (!isStorageReady() || STORAGE_MODE != 0) {
+    return false;                       // FFat 模式是一个样本一个文件，没有单一日志可下
+  }
+  File f = SD.open(DISPLAY_DATA_FILE, FILE_READ);
+  if (!f) {
+    return false;
+  }
+  const size_t CHUNK = 1024;
+  char buf[CHUNK + 1];
+  size_t total = 0;
+  while (f.available()) {
+    size_t n = f.readBytes(buf, CHUNK);
+    if (n == 0) break;
+    buf[n] = '\0';
+    emit(String(buf));
+    total += n;
+    yield();                            // 让 WiFi / 其他任务有机会跑
+  }
+  f.close();
+  Serial.printf("[DOWNLOAD] 已发出 %u 字节 (%s)\n",
+                (unsigned)total, DISPLAY_DATA_FILE);
+  return true;
+}
+
 String getDisplayLatestRecord() {
   // ★ A8 的用户可见收益：优先返回【内存里】刚采到的那条。
   // 改造前这里只能去存储里读上一条已落盘的记录 ——
