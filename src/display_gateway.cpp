@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <HTTPUpdateServer.h>
 #include "display_gateway.h"
 
 static const char* AP_SSID = "ESP32S3-Gateway";
@@ -11,6 +12,21 @@ static const IPAddress AP_GW(192, 168, 10, 1);
 static const IPAddress AP_MASK(255, 255, 255, 0);
 
 static WebServer server(80);
+
+// ★ A10：OTA。
+//
+// 【为什么现成方案都不适用】
+//   ArduinoOTA  —— 要设备和开发机在同一局域网，靠 mDNS 推送。田里没网。
+//   HTTPUpdate  —— 设备主动去服务器拉固件。同样要网。
+//
+// 【这个场景的天然解法】display 模式下设备【自己就是】AP + HTTP 服务器。
+// 走到田里 → 拨 GPIO5 → 设备重启进 display 模式 → 手机连它的 AP
+// → 打开 /update 上传 .bin → 设备重启跑新固件。全程不需要任何网络。
+//
+// ⚠️ 必须带认证：AP 在野外，不加认证等于谁都能刷你的固件。
+static HTTPUpdateServer updater;
+static const char* OTA_USER = "field";
+static const char* OTA_PASS = "starved-logger";
 
 static String getFieldValue(const String& record, const char* key) {
   String pattern = String(key) + "=";
@@ -80,7 +96,12 @@ static String buildLatestPanels() {
     return "<section class='panel'><h2>Latest Sample</h2><p class='muted'>No data has been written yet.</p></section>";
   }
 
-  String moisture = getFieldValue(record, "moisture");
+  // ★ 2026-11-09：moisture（原始 ADC 码）→ vwc_pct + soil_q。
+  // 字段名跟着 buildMeasurementRecord 一起改了，这里不改就是读到空字符串、
+  // 卡片显示空白 —— 不报错，所以必须手动跟。
+  String vwcPct = getFieldValue(record, "vwc_pct");
+  String soilQ = getFieldValue(record, "soil_q");
+  String soilMv = getFieldValue(record, "soil_mv");
   String batteryMv = getFieldValue(record, "voltage_mv");
   if (batteryMv.length() == 0) {
     batteryMv = getFieldValue(record, "battery_mv");
@@ -92,7 +113,14 @@ static String buildLatestPanels() {
   String html;
   html += "<section class='panel'><h2>Latest Sample</h2>";
   html += "<div class='metrics'>";
-  html += buildMetricCard("Soil Moisture", moisture, "raw");
+  // 质量位不是 ok 就不显示数值 —— 显示一个推导自坏电压的 VWC 比显示 "--" 更糟。
+  // absent = 线掉了 / range = 超量程，两种都直接把原因摆在卡片上。
+  if (soilQ == "ok") {
+    html += buildMetricCard("Soil Moisture", vwcPct, "% VWC");
+    html += buildMetricCard("Soil Raw", soilMv, "mV");
+  } else {
+    html += buildMetricCard("Soil Moisture", soilQ.length() ? soilQ : "--", "");
+  }
   html += buildMetricCard("Battery", batteryMv, "mV");
   html += buildMetricCard("Temperature", tempC == "nan" ? "--" : tempC, "C");
   html += buildMetricCard("Humidity", humidity == "nan" ? "--" : humidity, "%");
@@ -101,7 +129,7 @@ static String buildLatestPanels() {
   return html;
 }
 
-static String buildPage() {
+static String buildPageHead() {
   String html;
   html += "<!doctype html><html><head><meta charset='utf-8'>";
   html += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
@@ -127,6 +155,9 @@ static String buildPage() {
   html += ".spectral-value{display:block;font-size:18px;margin-top:6px;}";
   html += "ul{margin:0;padding-left:18px;}li{margin:6px 0;line-height:1.4;}";
   html += ".muted{color:var(--muted);font-size:14px;}";
+  html += ".btn{display:inline-block;background:var(--accent);color:#fffdf8;text-decoration:none;"
+          "border-radius:12px;padding:12px 20px;font-size:16px;margin:4px 8px 4px 0;}";
+  html += ".btn:active{opacity:0.8;}";
   html += "@media (max-width:640px){body{padding:14px;}h1{font-size:24px;}.metric-value{font-size:22px;}}";
   html += "</style></head><body>";
   html += "<main class='shell'><section class='hero'>";
@@ -143,15 +174,90 @@ static String buildPage() {
   html += "</div></section>";
   html += "<section class='layout'>";
   html += buildLatestPanels();
-  html += "<section class='panel'><h2>History Log</h2>";
-  html += getDisplayStoredDataHtml();
-  html += "<p class='muted'>Refresh the page to load the latest sample from storage.</p>";
-  html += "</section></section></main></body></html>";
-  return html;
+  html += "<section class='panel'><h2>History Log</h2><ul>";
+  return html;                       // ← 到历史记录的 <ul> 为止，后面流式补
+}
+
+static String buildPageTail() {
+  return F("</ul><p class='muted'>Refresh the page to load the latest sample "
+           "from storage.</p></section></section></main>"
+           // 打开页面即对时：设备没有 RTC 也没有网络，浏览器是唯一时间源
+           "<p><a class='btn' href='/download' download='sensor_log.txt'>"
+           "\xe2\xac\x87 Download sensor_log.txt</a></p>"
+           "<p class='muted'>Firmware update: "
+           "<a href='/update'>/update</a></p>"
+           "<script>"
+           "fetch('/settime?epoch='+Math.floor(Date.now()/1000))"
+           ".then(r=>r.text()).then(t=>console.log('clock sync:',t))"
+           ".catch(e=>console.log('clock sync failed',e));"
+           "</script></body></html>");
+}
+
+// ★ A1：分块发送，不再把整页拼成一个 String。
+//
+// 原来是 server.send(200, "text/html", buildPage())——buildPage 里把
+// 【整个日志文件】拼进一个 String。文件涨到几百 KB 就会耗尽堆，而且
+// String 分配失败是静默的：页面截断但不报错。
+//
+// 现在：Content-Length 未知 → 先发头 → 逐行发历史 → 发尾。
+// 峰值内存从 O(日志大小) 降到 O(单行)。
+static void emitChunk(const String& s) { server.sendContent(s); }
+
+// ★ A3：浏览器对时。
+//
+// 【问题】记录里格式化时间戳的分支永远不执行——因为条件是
+// `now > 1700000000`，而全项目【没有任何地方设过系统时钟】。
+// 实际写进文件的只有 time_ms=millis()，而 millis() 每次 deep sleep
+// 醒来都从 0 重数。靠 sampleCounter 能反推相对时间，但没有绝对时间——
+// 农业数据的日变化曲线画不出来。
+//
+// 【为什么不用 NTP】田里没有网络回传，设备自己是 AP 不是 STA。
+// 【为什么不加 RTC 芯片】要改 PCB。
+//
+// 【解法】用户的手机就是唯一会来的那个设备。他打开仪表盘时，
+// 网页上的 JS 顺手把浏览器时间回传，设备 settimeofday()。
+// ESP32 的 RTC 在 deep sleep 期间继续走，对一次能撑很久
+// （晶振漂移大约每天几秒）。零硬件成本。
+static void handleSetTime() {
+  if (!server.hasArg("epoch")) {
+    server.send(400, "text/plain", "missing epoch");
+    return;
+  }
+  long long epoch = atoll(server.arg("epoch").c_str());
+  if (epoch < 1700000000LL) {                 // 2023-11 之前的值一律拒绝
+    server.send(400, "text/plain", "implausible epoch");
+    return;
+  }
+  struct timeval tv = { .tv_sec = (time_t)epoch, .tv_usec = 0 };
+  settimeofday(&tv, nullptr);
+  Serial.printf("[TIME] clock set from browser: %lld\n", epoch);
+  server.send(200, "text/plain", "ok");
+}
+
+// ★ 2026-12-16：原始数据文件下载。
+//
+// Content-Disposition 让浏览器存成文件而不是在标签页里显示；
+// CONTENT_LENGTH_UNKNOWN 走分块传输，理由见 main.cpp 里 streamDisplayRawData()
+// 的注释（文件随时在被 storage 任务追加，先报长度会对不上）。
+static void handleDownload() {
+  server.sendHeader("Content-Disposition", "attachment; filename=\"sensor_log.txt\"");
+  server.sendHeader("Cache-Control", "no-store");
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/plain; charset=utf-8", "");
+  if (!streamDisplayRawData(emitChunk)) {
+    // 头已经发出去了，只能在正文里说明 —— 下载到的文件会是这句话。
+    server.sendContent("ERROR: storage not ready, or no single log file in this storage mode.\n");
+  }
+  server.sendContent("");               // 空块 = 结束
 }
 
 static void handleRoot() {
-  server.send(200, "text/html", buildPage());
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/html", "");
+  server.sendContent(buildPageHead());
+  streamDisplayStoredData(emitChunk);        // 每行发一次，发完即释放
+  server.sendContent(buildPageTail());
+  server.sendContent("");                    // 空块 = 结束
 }
 
 void displayGatewaySetup() {
@@ -168,6 +274,9 @@ void displayGatewaySetup() {
   Serial.printf("[DISPLAY] Open: http://%s/\n", ip.toString().c_str());
 
   server.on("/", HTTP_GET, handleRoot);
+  server.on("/settime", HTTP_GET, handleSetTime);
+  server.on("/download", HTTP_GET, handleDownload);
+  updater.setup(&server, "/update", OTA_USER, OTA_PASS);   // ← 带认证的上传端点
   server.begin();
   Serial.println("[DISPLAY] HTTP server started.");
 }
